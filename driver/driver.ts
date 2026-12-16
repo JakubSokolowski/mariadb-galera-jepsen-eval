@@ -6,11 +6,11 @@ const DB_NODES = (process.env.DB_NODES ?? "db1:3306,db2:3306,db3:3306")
   .map((s) => s.trim())
   .filter(Boolean);
 
-const WORKER_COUNT = 3;
+const WORKER_COUNT = 6;
 const ACCOUNT_COUNT = 6;
 const INITIAL_BALANCE = 1000;
 const EXPECTED_TOTAL = ACCOUNT_COUNT * INITIAL_BALANCE;
-const LIST_KEY_COUNT = 4;
+const LIST_KEY_COUNT = 2;
 
 interface NodeSpec {
   addr: string;
@@ -73,6 +73,7 @@ interface WsrepStatus {
   clusterStatus: string;
   localState: string;
   ready: boolean;
+  lastCommitted: number;
 }
 
 async function getWsrepStatus(node: NodeSpec, timeoutMs = 1000): Promise<WsrepStatus | null> {
@@ -81,7 +82,7 @@ async function getWsrepStatus(node: NodeSpec, timeoutMs = 1000): Promise<WsrepSt
   try {
     const rows = await queryWithTimeout<Array<{ Variable_name: string; Value: string }>>(
       conn,
-      "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_size','wsrep_cluster_status','wsrep_local_state_comment','wsrep_ready')",
+      "SHOW STATUS WHERE Variable_name IN ('wsrep_cluster_size','wsrep_cluster_status','wsrep_local_state_comment','wsrep_ready','wsrep_last_committed')",
       [],
       timeoutMs
     );
@@ -92,7 +93,51 @@ async function getWsrepStatus(node: NodeSpec, timeoutMs = 1000): Promise<WsrepSt
       clusterStatus: map.get("wsrep_cluster_status") ?? "",
       localState: map.get("wsrep_local_state_comment") ?? "",
       ready: map.get("wsrep_ready") === "ON",
+      lastCommitted: Number(map.get("wsrep_last_committed") ?? "-1"),
     };
+  } finally {
+    await safeEnd(conn);
+  }
+}
+
+let nonPrimaryStreak = 0;
+
+// Standard Galera operator recovery: if a correlated all-node crash/power-loss leaves all
+// reachable nodes stuck in Non-Primary without a Primary Component, bootstrap on the node
+// with the highest wsrep_last_committed sequence number.
+async function maybeRecoverPrimaryComponent(): Promise<void> {
+  const statuses: Array<{ node: NodeSpec; st: WsrepStatus }> = [];
+  for (const n of nodes) {
+    const st = await getWsrepStatus(n, 600);
+    if (st) statuses.push({ node: n, st });
+  }
+  if (statuses.length < 2) {
+    nonPrimaryStreak = 0;
+    return;
+  }
+  const anyPrimary = statuses.some((x) => x.st.clusterStatus === "Primary");
+  if (anyPrimary) {
+    nonPrimaryStreak = 0;
+    return;
+  }
+  nonPrimaryStreak += 1;
+  if (nonPrimaryStreak < 2) return;
+  statuses.sort((a, b) => b.st.lastCommitted - a.st.lastCommitted);
+  const best = statuses[0];
+  const conn = await connectNode(best.node, 1000);
+  if (!conn) return;
+  try {
+    await conn.query({
+      sql: "SET GLOBAL wsrep_provider_options='pc.bootstrap=YES'",
+      timeout: 1500,
+    });
+    nonPrimaryStreak = 0;
+    sdk.reachable("galera_pc_bootstrap_recovered");
+    console.log(
+      `driver: pc.bootstrap=YES on ${best.node.addr} (last_committed=${best.st.lastCommitted})`
+    );
+  } catch {
+    // ignore transient failure
   } finally {
     await safeEnd(conn);
   }
@@ -361,6 +406,9 @@ async function opListRmwAppend(workerId: number): Promise<void> {
       timeout: 2000,
     });
     const cur = String((rows as Array<{ vals: string }>)[0]?.vals ?? "");
+    // Realistic brief application think-time between SELECT and UPDATE so concurrent
+    // transactions actually overlap on hot rows.
+    await Bun.sleep(sdk.randomInt(6) + 2);
     const next = cur.length > 0 ? `${cur},${tok}` : tok;
     await conn.query({
       sql: "UPDATE append_lists SET vals = ? WHERE list_key = ?",
@@ -456,6 +504,7 @@ async function opNodeWipeRejoin(): Promise<void> {
 }
 
 async function opVerify(): Promise<void> {
+  await maybeRecoverPrimaryComponent();
   const n = pickNode();
   const conn = await connectNode(n, 1500);
   if (!conn) return;
