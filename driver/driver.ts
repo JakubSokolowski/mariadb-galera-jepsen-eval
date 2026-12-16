@@ -1,5 +1,6 @@
 import mysql from "mysql2/promise";
 import * as sdk from "./savescum.ts";
+import { ElleHistory, type ElleOp } from "./elle.ts";
 
 const DB_NODES = (process.env.DB_NODES ?? "db1:3306,db2:3306,db3:3306")
   .split(",")
@@ -11,6 +12,7 @@ const ACCOUNT_COUNT = 6;
 const INITIAL_BALANCE = 1000;
 const EXPECTED_TOTAL = ACCOUNT_COUNT * INITIAL_BALANCE;
 const LIST_KEY_COUNT = 2;
+const ELLE_KEY_COUNT = 6;
 
 interface NodeSpec {
   addr: string;
@@ -212,6 +214,12 @@ async function initSchema(): Promise<void> {
         seq BIGINT NOT NULL
       ) ENGINE=InnoDB
     `);
+    await conn.query(`
+      CREATE TABLE IF NOT EXISTS elle_lists (
+        id INT PRIMARY KEY,
+        vals LONGTEXT NOT NULL
+      ) ENGINE=InnoDB
+    `);
 
     for (let i = 1; i <= ACCOUNT_COUNT; i++) {
       await conn.query(
@@ -223,6 +231,12 @@ async function initSchema(): Promise<void> {
       await conn.query(
         "INSERT IGNORE INTO append_lists (list_key, vals) VALUES (?, '')",
         [`list_${i}`]
+      );
+    }
+    for (let i = 0; i < ELLE_KEY_COUNT; i++) {
+      await conn.query(
+        "INSERT IGNORE INTO elle_lists (id, vals) VALUES (?, '')",
+        [i]
       );
     }
     await conn.query(
@@ -287,6 +301,7 @@ const committedMultiTxns: string[] = [];
 const rolledBackMultiTxns = new Set<string>();
 let multiSeq = 0;
 let wipeBusy = false;
+const elleHistory = new ElleHistory();
 
 function pickNode(): NodeSpec {
   return sdk.randomChoice(nodes);
@@ -466,6 +481,73 @@ async function opMultiTxn(workerId: number): Promise<void> {
       // ignore
     }
     sdk.reachable("multi_txn_aborted");
+  } finally {
+    await safeEnd(conn);
+  }
+}
+
+// Generic Elle list-append multi-operation SQL transaction (2..4 random reads/appends per txn)
+async function opElleTxn(): Promise<void> {
+  const n = pickNode();
+  const conn = await connectNode(n, 1500);
+  if (!conn) return;
+  const txId = elleHistory.allocTxId();
+  const opCount = sdk.randomInt(3) + 2; // 2..4 ops
+  const doRollback = sdk.randomInt(7) === 0;
+  const ops: ElleOp[] = [];
+  let inCommit = false;
+  try {
+    await conn.query({ sql: "BEGIN", timeout: 1500 });
+    for (let i = 0; i < opCount; i++) {
+      const key = sdk.randomInt(ELLE_KEY_COUNT);
+      const isRead = sdk.randomInt(2) === 0;
+      if (isRead) {
+        const [rows] = await conn.query({
+          sql: "SELECT vals FROM elle_lists WHERE id = ?",
+          values: [key],
+          timeout: 2000,
+        });
+        const raw = String((rows as Array<{ vals: string }>)[0]?.vals ?? "");
+        ops.push({ kind: "r", key, val: elleHistory.parseList(raw) });
+      } else {
+        const v = elleHistory.allocVal();
+        const vStr = String(v);
+        await conn.query({
+          sql: "UPDATE elle_lists SET vals = IF(vals = '', ?, CONCAT(vals, ',', ?)) WHERE id = ?",
+          values: [vStr, vStr, key],
+          timeout: 2000,
+        });
+        ops.push({ kind: "a", key, val: v });
+      }
+      if (i + 1 < opCount) {
+        await Bun.sleep(sdk.randomInt(4) + 1);
+      }
+    }
+    if (doRollback) {
+      await conn.query({ sql: "ROLLBACK", timeout: 1500 });
+      elleHistory.recordTx({ id: txId, node: n.addr, status: "aborted", ops });
+      sdk.reachable("elle_txn_rolled_back");
+    } else {
+      inCommit = true;
+      await conn.query({ sql: "COMMIT", timeout: 2000 });
+      elleHistory.recordTx({ id: txId, node: n.addr, status: "committed", ops });
+      sdk.reachable("elle_txn_committed");
+      sdk.explore("elle_committed_count", String(Math.min(60, elleHistory.txs.size)));
+    }
+  } catch {
+    if (inCommit) {
+      // Transport/timeout during COMMIT is indeterminate: never mark aborted to avoid G1a false positives
+      elleHistory.recordTx({ id: txId, node: n.addr, status: "indeterminate", ops });
+      sdk.reachable("elle_txn_indeterminate");
+    } else {
+      try {
+        await conn.query({ sql: "ROLLBACK", timeout: 800 });
+      } catch {
+        // ignore
+      }
+      elleHistory.recordTx({ id: txId, node: n.addr, status: "aborted", ops });
+      sdk.reachable("elle_txn_aborted");
+    }
   } finally {
     await safeEnd(conn);
   }
@@ -701,6 +783,98 @@ async function opVerify(): Promise<void> {
         sdk.reachable("aborted_write_verified");
       }
     }
+
+    // 5. Generic Elle list-append isolation & durability verification
+    if (elleHistory.txs.size > 0) {
+      const [elleRows] = await conn.query({
+        sql: "SELECT id, vals FROM elle_lists",
+        timeout: 1500,
+      });
+      const snapshots = new Map<number, number[]>();
+      for (const row of elleRows as Array<{ id: number; vals: string }>) {
+        snapshots.set(Number(row.id), elleHistory.parseList(String(row.vals ?? "")));
+      }
+      const findings = elleHistory.analyze(snapshots);
+      const findByKinds = (kinds: string[]) => findings.find((f) => kinds.includes(f.kind));
+
+      const g0 = findByKinds(["g0_duplicate", "g0_divergent_history"]);
+      sdk.always("elle_no_g0", !g0, g0 ? `${g0.kind}:${g0.detail}` : undefined);
+      const g1a = findByKinds(["g1a_aborted_read"]);
+      sdk.always("elle_no_g1a", !g1a, g1a?.detail);
+      const p2 = findByKinds(["p2_non_repeatable_read"]);
+      sdk.always("elle_no_p2", !p2, p2?.detail);
+      const p4 = findByKinds(["p4_lost_update"]);
+      sdk.always("elle_no_p4_lost_update", !p4, p4?.detail);
+      const siCycle = findByKinds(["g1c_circular_flow", "g_single_read_skew"]);
+      sdk.always("elle_no_si_cycle", !siCycle, siCycle ? `${siCycle.kind}:${siCycle.detail}` : undefined);
+
+      const g2 = findByKinds(["g2_write_skew"]);
+      if (g2) {
+        sdk.reachable("elle_g2_write_skew");
+        sdk.explore("elle_anomaly", "g2_write_skew");
+      }
+
+      if (g0 || g1a || p2 || p4 || siCycle) {
+        for (const f of findings) {
+          console.error(`DEFECT elle_${f.kind} ${f.detail}`);
+        }
+        await dumpDiag("elle_isolation");
+        await sdk.flush();
+      } else {
+        sdk.reachable("elle_verified");
+      }
+
+      // Check durability of committed Elle appends after quorum barrier + wsrep_sync_wait=1
+      let missingPair: { key: number; val: number } | null = null;
+      for (const [k, vals] of elleHistory.committedAppendsByKey.entries()) {
+        const curSet = new Set(snapshots.get(k) ?? []);
+        for (const v of vals) {
+          if (!curSet.has(v)) {
+            missingPair = { key: k, val: v };
+            break;
+          }
+        }
+        if (missingPair) break;
+      }
+      if (missingPair) {
+        const barrier = await quorumBarrier();
+        if (barrier !== null) {
+          const c2 = await connectNode(pickNode(), 1500);
+          if (c2) {
+            try {
+              await c2.query({ sql: "SET SESSION wsrep_sync_wait = 1", timeout: 1500 });
+              const [rows2] = await c2.query({
+                sql: "SELECT vals FROM elle_lists WHERE id = ?",
+                values: [missingPair.key],
+                timeout: 2000,
+              });
+              const cur2 = new Set(
+                elleHistory.parseList(String((rows2 as Array<{ vals: string }>)[0]?.vals ?? ""))
+              );
+              const durable = cur2.has(missingPair.val);
+              sdk.always(
+                "elle_committed_durable",
+                durable,
+                `key=${missingPair.key}_missingVal=${missingPair.val}_present=${cur2.size}_barrier=${barrier}`
+              );
+              if (!durable) {
+                console.error(
+                  `DEFECT elle_committed_durable key=${missingPair.key} missingVal=${missingPair.val} after barrier=${barrier}`
+                );
+                await dumpDiag("elle_lost_write");
+                await sdk.flush();
+              }
+            } catch {
+              // ignore transport failure during barrier verify
+            } finally {
+              await safeEnd(c2);
+            }
+          }
+        }
+      } else {
+        sdk.always("elle_committed_durable", true);
+      }
+    }
   } catch {
     // ignore transient fault errors on verify socket
   } finally {
@@ -713,6 +887,7 @@ const WORKLOAD_FEATURES = [
   "kv_write",
   "list_rmw_append",
   "multi_txn",
+  "elle_txn",
   "node_wipe_rejoin",
 ] as const;
 type WorkloadFeature = (typeof WORKLOAD_FEATURES)[number];
@@ -723,15 +898,16 @@ async function workerLoop(
 ): Promise<void> {
   while (true) {
     const weighted: Array<readonly [number, () => Promise<void>]> = [];
-    if (enabled.bank_transfer) weighted.push([22, () => opBankTransfer()]);
-    if (enabled.kv_write) weighted.push([22, () => opKvWrite(workerId)]);
-    if (enabled.list_rmw_append) weighted.push([24, () => opListRmwAppend(workerId)]);
-    if (enabled.multi_txn) weighted.push([14, () => opMultiTxn(workerId)]);
+    if (enabled.bank_transfer) weighted.push([14, () => opBankTransfer()]);
+    if (enabled.kv_write) weighted.push([16, () => opKvWrite(workerId)]);
+    if (enabled.list_rmw_append) weighted.push([14, () => opListRmwAppend(workerId)]);
+    if (enabled.multi_txn) weighted.push([10, () => opMultiTxn(workerId)]);
+    if (enabled.elle_txn) weighted.push([30, () => opElleTxn()]);
     if (enabled.node_wipe_rejoin) weighted.push([4, () => opNodeWipeRejoin()]);
-    weighted.push([14, () => opVerify()]);
+    weighted.push([12, () => opVerify()]);
     const action = sdk.drawWeighted(weighted);
     await action();
-    await Bun.sleep(sdk.randomInt(10) + 2);
+    await Bun.sleep(sdk.randomInt(8) + 1);
   }
 }
 
@@ -747,8 +923,8 @@ if (prepared.engine === "legacy") {
   sdk.explore("workload_engine", "swarm");
   const features = sdk.swarmFeatures(WORKLOAD_FEATURES, {
     minActive: 2,
-    allOnProbability: 0.2,
-    probabilities: { list_rmw_append: 0.75, kv_write: 0.75 },
+    allOnProbability: 0.25,
+    probabilities: { elle_txn: 0.85, list_rmw_append: 0.7, kv_write: 0.7 },
   });
   await Promise.all(
     Array.from({ length: WORKER_COUNT }, (_, i) => workerLoop(i + 1, features))
