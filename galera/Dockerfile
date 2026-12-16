@@ -1,10 +1,11 @@
 FROM mariadb:12.1.2
 
-# Pre-seed a clean MariaDB data directory (without grastate.dat) so Firecracker
-# boots all 3 nodes quickly and wipe_restart re-seeds a fresh datadir for SST rejoin.
-RUN rm -rf /var/lib/mysql/* && \
-    mariadb-install-db --user=mysql --datadir=/var/lib/mysql --auth-root-authentication-method=normal >/dev/null && \
-    mariadbd --user=mysql --datadir=/var/lib/mysql --skip-networking --socket=/tmp/init.sock \
+# Pre-seed a clean MariaDB data directory in /opt/mysql-seed (outside the mounted
+# /var/lib/mysql crash volume) so the bootstrap node seeds its ext4 volume quickly
+# and wipe_restart leaves an empty datadir for SST rejoin.
+RUN mkdir -p /opt/mysql-seed && \
+    mariadb-install-db --user=mysql --datadir=/opt/mysql-seed --auth-root-authentication-method=normal >/dev/null && \
+    mariadbd --user=mysql --datadir=/opt/mysql-seed --skip-networking --socket=/tmp/init.sock \
       --innodb-buffer-pool-size=32M --innodb-log-file-size=16M & \
     pid="$!" && \
     for i in $(seq 1 60); do \
@@ -19,8 +20,9 @@ RUN rm -rf /var/lib/mysql/* && \
     " && \
     mariadb-admin --socket=/tmp/init.sock -u root shutdown && \
     wait "$pid" && \
-    rm -f /var/lib/mysql/grastate.dat /var/lib/mysql/galera.cache /var/lib/mysql/gvwstate.dat /tmp/init.sock && \
-    chown -R mysql:mysql /var/lib/mysql
+    rm -f /opt/mysql-seed/grastate.dat /opt/mysql-seed/galera.cache /opt/mysql-seed/gvwstate.dat /tmp/init.sock && \
+    chown -R mysql:mysql /opt/mysql-seed && \
+    rm -rf /var/lib/mysql/*
 
 COPY galera/entrypoint.sh /usr/local/bin/galera-entrypoint.sh
 RUN chmod +x /usr/local/bin/galera-entrypoint.sh

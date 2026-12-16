@@ -25,6 +25,10 @@ if [ "$BOOTSTRAP" = "1" ] && [ ! -f /var/lib/mysql/grastate.dat ]; then
     fi
   done
   if [ "$peer_alive" = "0" ]; then
+    if [ ! -d /var/lib/mysql/mysql ]; then
+      cp -a /opt/mysql-seed/. /var/lib/mysql/
+      chown -R mysql:mysql /var/lib/mysql
+    fi
     EXTRA_ARGS+=("--wsrep-new-cluster")
   fi
 fi
@@ -61,5 +65,5 @@ exec mariadbd \
   --wsrep-node-name="$NODE_NAME" \
   --wsrep-node-address="$MY_IP" \
   --wsrep-sst-method=rsync \
-  --wsrep-provider-options="gcache.size=16M;gmcast.listen_addr=tcp://0.0.0.0:4567;evs.suspect_timeout=PT2S;evs.inactive_timeout=PT4S;evs.install_timeout=PT3S" \
+  --wsrep-provider-options="gcache.size=16M;gmcast.listen_addr=tcp://0.0.0.0:4567;evs.keepalive_period=PT0.5S;evs.causal_keepalive_period=PT0.5S;evs.inactive_check_period=PT0.5S;evs.suspect_timeout=PT2S;evs.inactive_timeout=PT4S;evs.install_timeout=PT3S" \
   "${EXTRA_ARGS[@]}"
