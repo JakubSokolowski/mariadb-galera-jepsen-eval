@@ -1,0 +1,75 @@
+name: mariadb-galera-1212-jepsen-eval
+
+services:
+  db1:
+    build:
+      context: .
+      dockerfile: galera/Dockerfile
+    environment:
+      GALERA_NODE_NAME: "db1"
+      GALERA_BOOTSTRAP: "1"
+      GALERA_PEERS: "db1,db2,db3"
+    volumes:
+      - db1_data:/var/lib/mysql
+    ports:
+      - "3306:3306"
+
+  db2:
+    build:
+      context: .
+      dockerfile: galera/Dockerfile
+    environment:
+      GALERA_NODE_NAME: "db2"
+      GALERA_BOOTSTRAP: "0"
+      GALERA_PEERS: "db1,db2,db3"
+    depends_on:
+      db1:
+        condition: service_started
+    volumes:
+      - db2_data:/var/lib/mysql
+
+  db3:
+    build:
+      context: .
+      dockerfile: galera/Dockerfile
+    environment:
+      GALERA_NODE_NAME: "db3"
+      GALERA_BOOTSTRAP: "0"
+      GALERA_PEERS: "db1,db2,db3"
+    depends_on:
+      db1:
+        condition: service_started
+    volumes:
+      - db3_data:/var/lib/mysql
+
+  driver:
+    build:
+      context: ./driver
+      dockerfile: Dockerfile
+    environment:
+      DB_NODES: "db1:3306,db2:3306,db3:3306"
+    depends_on:
+      db1:
+        condition: service_started
+      db2:
+        condition: service_started
+      db3:
+        condition: service_started
+    labels:
+      savescum.role: driver
+      savescum.setup_complete: manual
+      savescum.faults.target: "false"
+      savescum.faults.initial_delay_ms: "300"
+      savescum.faults.min_interval_ms: "600"
+      savescum.faults.max_interval_ms: "1600"
+      savescum.faults.restart_delay_ms: "200"
+      savescum.faults.clock_jump_min_ms: "2000"
+      savescum.faults.clock_jump_max_ms: "15000"
+      savescum.faults.power_loss_mode: "mixed"
+      savescum.faults.power_loss_volume_mib: "96"
+      savescum.faults.swarm: "true"
+
+volumes:
+  db1_data: {}
+  db2_data: {}
+  db3_data: {}
