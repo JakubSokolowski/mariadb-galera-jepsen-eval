@@ -1,5 +1,5 @@
 import mysql from "mysql2/promise";
-import * as sdk from "./savescum.ts";
+import * as sdk from "@jakubsokolowski/savescum";
 import { ElleHistory, type ElleOp } from "./elle.ts";
 
 const DB_NODES = (process.env.DB_NODES ?? "db1:3306,db2:3306,db3:3306")
